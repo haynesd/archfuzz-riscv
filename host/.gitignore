@@ -68,6 +68,10 @@ CMakeUserPresets.json
 # Optional: waveform captures
 waveform.csv
 
+# Campaign checkpoints (resumable run state, not source)
+*.ckpt
+*.ckpt.diag
+
 # =============================================================================
 # OS Files
 # =============================================================================

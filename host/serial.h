@@ -99,21 +99,52 @@ void serial_send_run(serial_t *serial, int board_index, uint32_t seed, int steps
 --------------------------------------------------------------------------------
 serial_send_run_diag
 --------------------------------------------------------------------------------
-Transmits a framed RUN command that also carries an explicit diag_mode field,
-for manually bisecting a cross-board checksum divergence with rl_mode_run1
-(see the diag_mode doc at the top of board/runner.c for the 0/1/2 meanings).
-Not used by the rl/rl_scope bandit loop, which always calls serial_send_run
-(diag_mode implicitly 0) so a live campaign's results are unaffected.
+Transmits a framed RUN command that also carries an explicit diag_flags
+field, for manually bisecting a cross-board checksum divergence with
+rl_mode_run1 (see the RUN command doc at the top of board/runner.c for the
+full DIAG_* bitmask meanings). Not used by the rl/rl_scope bandit loop,
+which always calls serial_send_run (diag_flags implicitly 0, the
+DIAG_DEFAULT sentinel) so a live research campaign's results are
+unaffected.
 
 Parameters:
   serial      - open serial transport.
   board_index - board number in the range [0, RL_BOARD_COUNT).
   seed        - deterministic workload seed.
   steps       - workload length or stress parameter.
-  diag_mode   - 0 (full workload), 1 (ALU-only), or 2 (ALU + memory, no AMO/branch).
+  diag_flags  - 0 (DIAG_DEFAULT sentinel, full workload) or an explicit
+                bitwise-OR of the DIAG_* construct flags from runner.c.
 --------------------------------------------------------------------------------
 */
-void serial_send_run_diag(serial_t *serial, int board_index, uint32_t seed, int steps, int diag_mode);
+void serial_send_run_diag(serial_t *serial, int board_index, uint32_t seed, int steps, int diag_flags);
+
+/*
+--------------------------------------------------------------------------------
+serial_send_run_power
+--------------------------------------------------------------------------------
+Transmits a framed RUN command carrying diag_flags and a load_threads
+field - the full 4-argument RUN wire format. load_threads tells the board
+to run that many extra CPU-bound busy-work threads concurrently with the
+measured workload (see the RUN command doc at the top of board/runner.c),
+purely to make the board's power draw during the window large enough for
+the D_power reward term in host/rl.c to resolve above noise - a single
+measured core's current draw alone is too small a fraction of total board
+power to see on the shunt/scope. The load threads touch no shared state
+with the measured workload, so checksum/total_ns/worst_window/worst_ns are
+unaffected by this field.
+
+Parameters:
+  serial          - open serial transport.
+  board_index     - board number in the range [0, RL_BOARD_COUNT).
+  seed            - deterministic workload seed.
+  steps           - workload length or stress parameter.
+  diag_flags      - 0 (DIAG_DEFAULT sentinel) or an explicit DIAG_* bitmask.
+  load_threads    - 0 (no extra threads) or the number of concurrent
+                    power-load threads to run alongside the measured
+                    workload.
+--------------------------------------------------------------------------------
+*/
+void serial_send_run_power(serial_t *serial, int board_index, uint32_t seed, int steps, int diag_flags, int load_threads);
 
 /*
 -------------------------------------------------------------------------------

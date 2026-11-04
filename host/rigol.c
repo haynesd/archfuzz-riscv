@@ -357,6 +357,32 @@ rigol_session_t *rigol_arm_single_capture(const rigol_config_t *config) {
     rigol_scpi_query(sock, "*IDN?", idn, sizeof(idn));
     rl_log_message(RL_LOG_INFO, "Rigol IDN: %s", idn);
 
+    /*
+     * Configure a real hardware trigger, unconditionally - unlike
+     * timebase/memory-depth below (deliberately "0 = leave as manually
+     * configured"), there's no reasonable case for this pipeline depending
+     * on whatever trigger condition happens to be leftover from manual
+     * front-panel use or another tool. Without this, :SING below arms but
+     * may never actually retrigger, and the scope silently keeps re-serving
+     * whatever capture is already sitting in memory - discovered when a
+     * full campaign came back with bit-identical wave_grand_total across
+     * every iteration despite checksums varying correctly per seed.
+     * trigger_threshold_v is reused as the hardware level too (POS/rising
+     * edge matches waveform_find_rising_edge_index()'s own
+     * prev < threshold_v && curr >= threshold_v search), so the hardware
+     * trigger and the software alignment search agree on what "triggered"
+     * means instead of being two unrelated concepts sharing a field name.
+     */
+    {
+        char trig_cmd[64];
+        rigol_scpi_write(sock, ":TRIG:MODE EDGE");
+        snprintf(trig_cmd, sizeof(trig_cmd), ":TRIG:EDG:SOUR %s", config->trigger_channel);
+        rigol_scpi_write(sock, trig_cmd);
+        rigol_scpi_write(sock, ":TRIG:EDG:SLOP POS");
+        snprintf(trig_cmd, sizeof(trig_cmd), ":TRIG:EDG:LEV %.6f", config->trigger_threshold_v);
+        rigol_scpi_write(sock, trig_cmd);
+    }
+
     if (config->timebase_scale_s > 0.0) {
         char cmd[64];
         snprintf(cmd, sizeof(cmd), ":TIM:SCAL %.9e", config->timebase_scale_s);
@@ -462,7 +488,47 @@ waveform_capture_set_t rigol_capture_scope_set(rigol_session_t *session) {
     rigol_socket_t sock = session->sock;
     const rigol_config_t *config = session->config;
 
-    rigol_scpi_write(sock, ":STOP");
+    /*
+     * Confirm the single-shot armed by rigol_arm_single_capture() actually
+     * completed on its own (a real trigger event fired and the scope
+     * auto-stopped) before trusting anything in memory. By the time this
+     * function runs, the board RUN sequence has already finished, so if
+     * the hardware trigger is configured correctly the real event already
+     * happened and this resolves on the first attempt or two - it is not
+     * an expected real wait, just a safety bound matching the poll in
+     * rigol_arm_single_capture(). Previously this sent :STOP unconditionally
+     * and read memory regardless of whether :SING ever retriggered, which
+     * silently served stale data from whatever capture was already sitting
+     * in memory - the root cause of a full campaign coming back with
+     * bit-identical wave_grand_total across every iteration.
+     */
+    {
+        bool triggered = false;
+        char status[RIGOL_MAX_LINE];
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            rigol_scpi_query(sock, ":TRIG:STATUS?", status, sizeof(status));
+            if (strncmp(status, "STOP", 4) == 0) {
+                triggered = true;
+                break;
+            }
+            Sleep(20);
+        }
+
+        if (!triggered) {
+            rl_log_message(RL_LOG_WARN,
+                           "Single-shot never triggered (scope still waiting after board "
+                           "RUN sequence completed) - discarding this iteration's capture "
+                           "rather than reading stale data");
+            rigol_scpi_write(sock, ":STOP");
+            RIGOL_CLOSESOCK(sock);
+            free(session);
+            waveform_capture_set_t empty;
+            memset(&empty, 0, sizeof(empty));
+            return empty;
+        }
+    }
+
+    rigol_scpi_write(sock, ":STOP"); /* idempotent once already STOP; harmless safety net */
 
     long total_points = 1200;
     long trig_index = rigol_compute_trigger_index(sock, config->trigger_channel, &total_points);

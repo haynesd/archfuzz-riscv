@@ -79,7 +79,7 @@ fi
 if [ -f "$RUNNER_SRC" ]; then
     if command -v gcc >/dev/null 2>&1; then
         echo "[*] Compiling runner.c..."
-        gcc -O2 -Wall -Wextra -std=gnu11 -o "$RUNNER_BIN" "$RUNNER_SRC"
+        gcc -O2 -Wall -Wextra -std=gnu11 -o "$RUNNER_BIN" "$RUNNER_SRC" -lpthread
         chown "${USERNAME}:${USERNAME}" "$RUNNER_BIN"
         chmod 755 "$RUNNER_BIN"
     else

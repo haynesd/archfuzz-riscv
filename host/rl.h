@@ -29,6 +29,84 @@ Design Notes
 
 /*
 -------------------------------------------------------------------------------
+DIAG_* construct flags
+-------------------------------------------------------------------------------
+Host-side mirror of the bitmask defined in board/runner.c - must stay in
+sync with that file's DIAG_* values, since these are sent over the wire as
+the RUN command's diag_flags field. 0 is the reserved
+DIAG_DEFAULT sentinel (the normal full workload); any nonzero value is an
+explicit bitwise-OR of the flags below. See the RUN command doc at the top
+of board/runner.c for full semantics of both fields.
+-------------------------------------------------------------------------------
+*/
+#define DIAG_ALU         (1 << 0)
+#define DIAG_MEMORY      (1 << 1)
+#define DIAG_AMO         (1 << 2)
+#define DIAG_BRANCH      (1 << 3)
+#define DIAG_FP          (1 << 4)
+#define DIAG_MISALIGN    (1 << 5)
+#define DIAG_CSR_CYCLE   (1 << 6)
+#define DIAG_CSR_TIME    (1 << 7)
+#define DIAG_CSR_INSTRET (1 << 8)
+#define DIAG_AMO_D       (1 << 9)  /* 64-bit (.d) AMOs */
+#define DIAG_LRSC        (1 << 10) /* lr.w/sc.w + lr.d/sc.d */
+#define DIAG_DIV         (1 << 11) /* DIV/DIVU/REM/REMU edge cases */
+#define DIAG_FP_SINGLE   (1 << 12) /* single-precision denormal/NaN/rounding-tie */
+#define DIAG_BITMANIP    (1 << 13) /* Zbb clz/ctz/cpop/ror */
+#define DIAG_FRM         (1 << 14) /* non-default FP rounding mode probe */
+
+#define DIAG_ALL_BITS (DIAG_ALU | DIAG_MEMORY | DIAG_AMO | DIAG_BRANCH | \
+                       DIAG_FP | DIAG_MISALIGN | DIAG_CSR_CYCLE | \
+                       DIAG_CSR_TIME | DIAG_CSR_INSTRET | DIAG_AMO_D | \
+                       DIAG_LRSC | DIAG_DIV | DIAG_FP_SINGLE | \
+                       DIAG_BITMANIP | DIAG_FRM)
+
+/*
+-------------------------------------------------------------------------------
+OP_* opcode-attribution ids
+-------------------------------------------------------------------------------
+Host-side mirror of the OP_* enum in board/runner.c (same duplication
+pattern already used for DIAG_* above) - must stay in sync, since these
+values arrive over the wire as the DONE line's last_op_id field. See that
+enum's doc comment in runner.c for the dispatch-level-vs-sub-op-id
+rationale. rl_op_id_name() translates a value for logging/CSV.
+-------------------------------------------------------------------------------
+*/
+enum {
+    OP_NONE = 0,
+
+    OP_ALU, OP_MEMORY, OP_AMO, OP_BRANCH, OP_FP, OP_MISALIGN,
+    OP_CSR_CYCLE, OP_CSR_TIME, OP_CSR_INSTRET, OP_AMO_D, OP_LRSC, OP_DIV,
+    OP_FP_SINGLE, OP_BITMANIP, OP_FRM,
+
+    OP_AMO_ADD_W, OP_AMO_XOR_W, OP_AMO_AND_W, OP_AMO_OR_W, OP_AMO_SWAP_W,
+    OP_AMO_MIN_W, OP_AMO_MAX_W, OP_AMO_MINU_W, OP_AMO_MAXU_W,
+
+    OP_AMO_ADD_D, OP_AMO_XOR_D, OP_AMO_AND_D, OP_AMO_OR_D, OP_AMO_SWAP_D,
+    OP_AMO_MIN_D, OP_AMO_MAX_D, OP_AMO_MINU_D, OP_AMO_MAXU_D,
+
+    OP_LR_SC_W, OP_LR_SC_D,
+
+    OP_DIV_S32_ZERO, OP_REM_S32_ZERO, OP_DIVU_ZERO, OP_REMU_ZERO,
+    OP_DIV_OVERFLOW, OP_REM_OVERFLOW, OP_DIV_S64_ZERO, OP_REM_S64_ZERO,
+    OP_DIVU64_ZERO, OP_REMU64_ZERO, OP_DIV64_OVERFLOW, OP_REM64_OVERFLOW,
+
+    OP_CLZ, OP_CTZ, OP_CPOP, OP_ROR,
+
+    OP_FRM_SET, OP_FRM_COMPUTE, OP_FRM_RESTORE
+};
+
+const char *rl_op_id_name(uint32_t op_id);
+
+/* Mirrors MAX_LOAD_THREADS in board/runner.c - the ceiling on how many
+   concurrent power-load threads a board will run alongside the measured
+   workload. Values above this are clamped to 0 board-side, so the host
+   validates against the same bound up front rather than silently sending
+   a value the board will just ignore. */
+#define RL_MAX_LOAD_THREADS 15
+
+/*
+-------------------------------------------------------------------------------
 triple_result_t
 -------------------------------------------------------------------------------
 Aggregates the architectural and waveform results for one seed/steps test case
@@ -65,6 +143,7 @@ typedef struct {
     uint32_t flags[RL_BOARD_COUNT];
     uint32_t worst_window[RL_BOARD_COUNT];
     uint64_t worst_ns[RL_BOARD_COUNT]; /* wall-clock nanoseconds for the worst window; not a CPU cycle count */
+    uint32_t last_op_id[RL_BOARD_COUNT]; /* OP_NONE unless flags[i] != 0 - see board/runner.c's OP_* enum */
     wave_metrics_t wave[RL_BOARD_COUNT];
     bool done[RL_BOARD_COUNT];
     bool ok;
@@ -149,6 +228,34 @@ double rl_compute_combined_reward(const triple_result_t *result, const wave_diff
 
 /*
 -------------------------------------------------------------------------------
+rl_compute_construct_divergence
+-------------------------------------------------------------------------------
+Like rl_compute_digital_divergence, but deliberately excludes D_timing and
+D_power (the window_bonus/worst_ns term and the caller-side RL_GAMMA*wave
+term) - alpha*D_semantic + delta*D_fault only.
+
+Exists for the construct-selection bandit (see adaptive_diag in
+rl_run_options_t below): D_timing is dominated by routine cross-board
+clock-speed skew that grows with run duration regardless of which DIAG_*
+construct is under test, and D_power needs a captured waveform at all. Both
+would swamp the one signal that actually indicates a construct is worth
+revisiting - a genuine checksum divergence or fault - exactly the failure
+mode that left the main step-count bandit converging on "run longest"
+instead of anything construct-specific. The step-count bandit still uses
+the full rl_compute_combined_reward; only construct selection uses this.
+
+Parameters:
+  result     - aggregate triplet result.
+  skip_board - board index to exclude from every pairwise comparison, or -1.
+
+Returns:
+  alpha*D_semantic + delta*D_fault.
+-------------------------------------------------------------------------------
+*/
+double rl_compute_construct_divergence(const triple_result_t *result, int skip_board);
+
+/*
+-------------------------------------------------------------------------------
 rl_choose_ucb_arm
 -------------------------------------------------------------------------------
 Selects the next arm (configuration) to run using the UCB1 algorithm.
@@ -222,21 +329,28 @@ rl_mode_run1
 Implements the executable's single-run validation mode.
 
 Parameters:
-  com_port    - COM port name.
-  board_index - board to exercise.
-  seed        - deterministic workload seed.
-  steps       - workload length or stress parameter.
-  diag_mode   - 0 for the normal full workload, or 1/2 to bisect a cross-board
-                checksum divergence down to a specific construct (see the
-                diag_mode doc at the top of board/runner.c). Only this manual
-                single-run mode can send a nonzero diag_mode; the rl/rl_scope
-                bandit loop always runs diag_mode 0.
+  com_port       - COM port name.
+  board_index    - board to exercise.
+  seed           - deterministic workload seed.
+  steps          - workload length or stress parameter.
+  diag_flags     - 0 for the normal full workload (DIAG_DEFAULT sentinel),
+                   or an explicit bitwise-OR of the DIAG_* construct flags
+                   to bisect a cross-board checksum divergence down to a
+                   specific construct (see the RUN command doc at the top
+                   of board/runner.c). Only this manual single-run mode and
+                   rl_mode_diag can send nonzero flags; the rl/rl_scope
+                   bandit loop always runs diag_flags 0.
+  load_threads   - 0 (no extra threads) or the number of concurrent
+                   CPU-bound power-load threads the board should run
+                   alongside the measured workload, to make the board's
+                   power draw large enough to resolve on the shunt/scope -
+                   see board/runner.c's RUN command doc.
 
 Returns:
   Process-style status code.
 -------------------------------------------------------------------------------
 */
-int rl_mode_run1(const char *com_port, int board_index, uint32_t seed, int steps, int diag_mode);
+int rl_mode_run1(const char *com_port, int board_index, uint32_t seed, int steps, int diag_flags, int load_threads);
 
 /*
 -------------------------------------------------------------------------------
@@ -289,6 +403,56 @@ Fields:
                          diagnostic run filling the disk). Ignored when
                          dump_waveform_dir is NULL. 0 with a non-NULL dir
                          defaults to 5 iterations.
+  diag_flags           - 0 (default) sends the normal full workload via
+                         serial_send_run, identical to every prior release
+                         of this loop. Nonzero routes every RUN command
+                         through serial_send_run_diag instead, so a live
+                         campaign can be deliberately driven with an
+                         explicit DIAG_* bitmask from board/runner.c (e.g.
+                         DIAG_CSR_CYCLE|DIAG_CSR_TIME|DIAG_CSR_INSTRET, the
+                         confirmed-reproducible CSR-read fault) purely to
+                         validate that the reward/bandit pipeline reacts
+                         correctly to a real divergence - never intended
+                         for an actual overnight research campaign, which
+                         should always leave this at 0.
+  load_threads         - 0 (default) sends RUN commands unchanged. Nonzero
+                         routes every RUN command through
+                         serial_send_run_power instead, telling each board
+                         to run that many extra CPU-bound threads
+                         concurrently with the measured workload - see
+                         board/runner.c's RUN command doc. Exists because a
+                         single measured core's current draw is too small
+                         a fraction of total board power to resolve on the
+                         shunt/scope used for the D_power reward term; a
+                         sustained multi-core load (proven experimentally
+                         against stress-ng --cpu N) is. Forced uniformly
+                         across whichever arm the bandit picks, the same
+                         way diag_flags is - not part of arm identity.
+  adaptive_diag        - false (default): diag_flags above is a single fixed
+                         value forced for the whole session, exactly as
+                         before. true: diag_flags is ignored (must be 0) and
+                         a second, independent UCB1 bandit - one arm per
+                         DIAG_* construct plus a DEFAULT arm (0, the normal
+                         combined workload) - picks which construct runs
+                         each iteration, the same way the existing bandit
+                         picks step count. This is what lets a real overnight
+                         campaign actually reach CSR/FP/misalign instead of
+                         only ever running DIAG_DEFAULT: previously diag_flags
+                         was campaign-wide and fixed at 0 for every normal
+                         run, so those constructs were structurally
+                         unreachable no matter how long the campaign ran or
+                         how well the step-count bandit converged. The
+                         construct bandit is updated with
+                         rl_compute_construct_divergence (semantic+fault
+                         only), not the full combined reward, so cross-board
+                         clock skew can't starve a rare construct the way it
+                         dominated step-count selection. A fixed fraction of
+                         iterations (RL_DIAG_EXPLORE_EPSILON in rl.c) are
+                         forced to a uniformly random construct arm instead
+                         of UCB1's argmax, so a confirmed high-reward arm
+                         (e.g. a reproducible SIGILL fault) can't fully
+                         starve exploration of the remaining constructs for
+                         the rest of a long campaign.
 -------------------------------------------------------------------------------
 */
 typedef struct {
@@ -300,6 +464,9 @@ typedef struct {
     int board_delay_ms;
     const char *dump_waveform_dir;
     int dump_waveform_count;
+    int diag_flags;
+    int load_threads;
+    bool adaptive_diag;
 } rl_run_options_t;
 
 /*
@@ -326,5 +493,75 @@ int rl_mode_loop(const char *com_port,
                  uint32_t seed_hi,
                  const rigol_config_t *rigol,
                  const rl_run_options_t *options);
+
+/*
+-------------------------------------------------------------------------------
+rl_diag_arm_t
+-------------------------------------------------------------------------------
+One arm in the category-bisecting bandit used by rl_mode_diag(). Unlike
+rl_arm_t (which explores step counts), each arm here is a single DIAG_*
+construct tested in isolation at a fixed step count - so the bandit
+explores *which construct* correlates with divergence, the same way the
+main campaign explores *how long* to run.
+-------------------------------------------------------------------------------
+*/
+typedef struct {
+    int diag_flags;
+    const char *name;
+    uint64_t pulls;
+    double mean_reward;
+} rl_diag_arm_t;
+
+/*
+-------------------------------------------------------------------------------
+rl_diag_options_t
+-------------------------------------------------------------------------------
+Experiment-control settings specific to rl_mode_diag(), layered the same
+way rl_run_options_t is for rl_mode_loop().
+
+Fields:
+  rng_seed          - master seed for the deterministic seed-selection PRNG.
+                       0 means "derive a seed from the current time".
+  results_path      - optional path to a CSV file that receives one row per
+                       completed iteration, or NULL to disable.
+  steps             - fixed step count used for every arm (the category
+                       bandit does not also explore step count).
+-------------------------------------------------------------------------------
+*/
+typedef struct {
+    uint32_t rng_seed;
+    const char *results_path;
+    int steps;
+} rl_diag_options_t;
+
+/*
+-------------------------------------------------------------------------------
+rl_mode_diag
+-------------------------------------------------------------------------------
+Implements the category-bisecting bandit mode: explores which single
+DIAG_* construct correlates with cross-board divergence, using the same
+reward/UCB machinery as rl_mode_loop (rl_parse_done_line,
+rl_compute_digital_divergence, rl_choose_ucb_arm, rl_update_arm) but with
+rl_diag_arm_t arms instead of step-count arms. Intended for bisecting a
+suspected real divergence down to a specific construct - kept entirely
+separate from rl_mode_loop so the real research campaign's arm space,
+checkpoint format, and CSV schema are never touched by this mode's
+existence.
+
+Parameters:
+  com_port - COM port name.
+  seed_lo  - inclusive lower seed bound.
+  seed_hi  - inclusive upper seed bound.
+  options  - optional experiment-control settings, or NULL to use defaults
+             (time-derived RNG seed, no results CSV, steps=1024).
+
+Returns:
+  Process-style status code. The loop is normally continuous until terminated.
+-------------------------------------------------------------------------------
+*/
+int rl_mode_diag(const char *com_port,
+                 uint32_t seed_lo,
+                 uint32_t seed_hi,
+                 const rl_diag_options_t *options);
 
 #endif

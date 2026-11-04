@@ -17,6 +17,9 @@ Modes
   rl        - run the architectural-only RL loop
   rl_scope  - run the RL loop with 4-channel Rigol capture, CH4 trigger
               alignment, and CH1-CH3 differential waveform analysis
+  rl_diag   - category-bisecting bandit: explores which single DIAG_*
+              construct (ALU/memory/AMO/branch/FP/misalign/CSR-*)
+              correlates with cross-board divergence
 ===============================================================================
 */
 
@@ -31,10 +34,11 @@ static void print_usage_and_exit(void) {
     die(
         "Usage:\n"
         "  rl_host.exe ping <COM_PORT> <BOARD>\n"
-        "  rl_host.exe run1 <COM_PORT> <BOARD> <SEED> <STEPS> [DIAG_MODE]\n"
+        "  rl_host.exe run1 <COM_PORT> <BOARD> <SEED> <STEPS> [DIAG_FLAGS] [LOAD_THREADS]\n"
         "  rl_host.exe rl <COM_PORT> <SEED_START> <SEED_END>\n"
         "  rl_host.exe rl_scope <COM_PORT> <SEED_START> <SEED_END> <SCOPE_IP> <SCOPE_PORT> "
-        "[PRE_TRIGGER_SAMPLES] [WINDOW_SAMPLES] [TRIGGER_THRESHOLD_V] [TIMEBASE_SCALE_S] [TIMEBASE_OFFSET_S] [MEMORY_DEPTH]\n\n"
+        "[PRE_TRIGGER_SAMPLES] [WINDOW_SAMPLES] [TRIGGER_THRESHOLD_V] [TIMEBASE_SCALE_S] [TIMEBASE_OFFSET_S] [MEMORY_DEPTH]\n"
+        "  rl_host.exe rl_diag <COM_PORT> <SEED_START> <SEED_END>\n\n"
         "MEMORY_DEPTH (rl_scope only, optional, requires both timebase args present) -\n"
         "points per channel to request via :ACQ:MDEP before arming. Needed because\n"
         "WINDOW_SAMPLES can only select a sub-range of what the scope actually\n"
@@ -47,7 +51,7 @@ static void print_usage_and_exit(void) {
         "  CH2 = Board B power\n"
         "  CH3 = Board C power\n"
         "  CH4 = FPGA trigger (window alignment reference)\n\n"
-        "Optional flags (apply to rl / rl_scope, must precede the mode name):\n"
+        "Optional flags (apply to rl / rl_scope / rl_diag, must precede the mode name):\n"
         "  --debug                     enable debug-level logging\n"
         "  --log <FILE>                also log to FILE\n"
         "  --rng-seed <N>               seed the deterministic seed-selection PRNG\n"
@@ -64,6 +68,30 @@ static void print_usage_and_exit(void) {
         "                              iteration - diagnostic for testing whether a link is\n"
         "                              being disturbed by insufficient settling time after\n"
         "                              the previous board's activity (default 0, no delay)\n"
+        "  --diag-flags <N>            force every RUN command in this rl/rl_scope session to\n"
+        "                              use bisection bitmask N (see DIAG_FLAGS table below)\n"
+        "                              instead of the normal full workload - for validating\n"
+        "                              the reward/bandit pipeline against a real, reproducible\n"
+        "                              divergence, NOT for an actual research campaign\n"
+        "                              (default 0, normal workload). Mutually exclusive with\n"
+        "                              --adaptive-diag\n"
+        "  --adaptive-diag             rl/rl_scope: a second UCB1 bandit picks diag_flags every\n"
+        "                              iteration (DEFAULT + each single DIAG_* construct below),\n"
+        "                              instead of diag_flags being fixed at 0 for the whole\n"
+        "                              campaign. This is what lets a real campaign actually\n"
+        "                              reach CSR/FP/misalign constructs; without it they are\n"
+        "                              never tested no matter how long the campaign runs. The\n"
+        "                              construct bandit is scored on D_semantic+D_fault only\n"
+        "                              (no timing/power), so cross-board clock skew can't starve\n"
+        "                              a rare construct the way it dominates step-count\n"
+        "                              selection. Mutually exclusive with --diag-flags\n"
+        "  --load-threads <N>          rl/rl_scope: run N extra CPU-bound threads on each\n"
+        "                              board alongside every measured workload (0-15, default\n"
+        "                              0). A single measured core's current draw is too small\n"
+        "                              to resolve on the shunt/scope the D_power reward term\n"
+        "                              depends on; N=3 (matching a proven stress-ng --cpu 4\n"
+        "                              validation) makes it measurable. Does not affect\n"
+        "                              checksum/total_ns - see board/runner.c's RUN doc\n"
         "  --dump-waveform <DIR>       write raw per-channel waveform samples (time_s,volts\n"
         "                              CSV) to DIR for the first few valid rl_scope\n"
         "                              iterations, so a capture can be plotted and visually\n"
@@ -71,31 +99,48 @@ static void print_usage_and_exit(void) {
         "                              instead of trusting only the reduced scalar metrics\n"
         "  --dump-waveform-count <N>   number of iterations to dump before stopping\n"
         "                              (default 5). Ignored without --dump-waveform\n\n"
-        "DIAG_MODE (run1 only, optional, default 0) - for manually bisecting a\n"
-        "cross-board checksum divergence down to a specific workload construct:\n"
-        "  0 = full workload (default): ALU + memory + AMO(1/32 steps) + branch(1/1024 steps)\n"
-        "  1 = ALU-only: multiply/shift/rotate mixing lines only, memory/AMO/branch skipped\n"
-        "  2 = ALU + memory, no AMO/branch\n"
-        "  3 = ALU + memory + AMO, no branch\n"
-        "  4 = FP-only: double-precision denormal/NaN/rounding-tie stress, isolated\n"
-        "      from ALU/memory/AMO/branch entirely - see board/runner.c\n"
-        "  5 = misaligned-access + CSR-read probe: deliberately misaligned 16/32-bit\n"
-        "      mem[] access, plus an rdcycle/rdtime/rdinstret read that raises SIGILL\n"
-        "      if the kernel's mcounteren/scounteren CSR doesn't permit it - see\n"
-        "      board/runner.c\n"
-        "  6 = misaligned-access only (bisects mode 5's two constructs apart)\n"
-        "  7 = CSR-read only (bisects mode 5's two constructs apart)\n\n"
+        "DIAG_FLAGS (run1's 5th arg, --diag-flags; optional, default 0)\n"
+        "-------------------------------------------------------------------------------\n"
+        "0 is a reserved sentinel meaning the normal full workload (ALU + memory +\n"
+        "AMO(1/32 steps) + branch(1/1024 steps)). Any nonzero value is an explicit\n"
+        "bitwise-OR (sum, since the bits never overlap) of the flags below - combine any\n"
+        "subset to isolate or test exactly what you want, no new modes ever needed:\n"
+        "  DIAG_ALU           1  unconditional multiply/shift/rotate mixing\n"
+        "  DIAG_MEMORY        2  load/modify/store into mem[], 4-byte aligned\n"
+        "  DIAG_AMO           4  9 RISC-V AMO ops, fires on ~1/32 of steps\n"
+        "  DIAG_BRANCH        8  branch-like XOR perturbation, ~1/1024 of steps\n"
+        "  DIAG_FP           16  double-precision denormal/NaN/rounding-tie stress\n"
+        "  DIAG_MISALIGN     32  deliberately misaligned 16/32-bit mem[] access\n"
+        "  DIAG_CSR_CYCLE    64  rdcycle read\n"
+        "  DIAG_CSR_TIME    128  rdtime read\n"
+        "  DIAG_CSR_INSTRET 256  rdinstret read\n"
+        "  DIAG_AMO_D       512  64-bit (.d) AMOs, the 9-op mirror of DIAG_AMO\n"
+        "  DIAG_LRSC       1024  lr.w/sc.w + lr.d/sc.d, bounded-retry probe\n"
+        "  DIAG_DIV        2048  DIV/DIVU/REM/REMU edge cases (div-by-zero, INT_MIN/-1)\n"
+        "  DIAG_FP_SINGLE  4096  single-precision denormal/NaN/rounding-tie\n"
+        "  DIAG_BITMANIP   8192  Zbb clz/ctz/cpop/ror (real opcode iff board's gcc\n"
+        "                        target defines __riscv_zbb, portable fallback otherwise)\n"
+        "  DIAG_FRM       16384  non-default FP rounding mode probe (self-restoring)\n"
+        "Example: 17 (=1+16) runs ALU+FP only; 448 (=64+128+256) runs all three CSR\n"
+        "reads together. See board/runner.c's RUN command doc for full semantics,\n"
+        "including LOAD_THREADS (run1's 6th arg / --load-threads), which is a plain\n"
+        "thread count (0-15), unrelated to the DIAG_FLAGS bitmask.\n\n"
         "Examples:\n"
         "  rl_host.exe ping COM5 0\n"
         "  rl_host.exe run1 COM5 0 12345 256\n"
-        "  rl_host.exe run1 COM5 0 12345 4096 1\n"
+        "  rl_host.exe run1 COM5 0 12345 4096 17\n"
+        "  rl_host.exe run1 COM5 0 12345 4096 0 3\n"
         "  rl_host.exe rl COM5 16 65536\n"
         "  rl_host.exe --rng-seed 42 --results run1.csv rl COM5 16 65536\n"
+        "  rl_host.exe --load-threads 3 --results run1.csv rl_scope COM5 16 65536 192.168.1.178 5555\n"
         "  rl_host.exe rl_scope COM5 16 65536 192.168.1.178 5555\n"
         "  rl_host.exe rl_scope COM5 16 65536 192.168.1.178 5555 32 512 1.0\n"
         "  rl_host.exe --checkpoint run1.ckpt --results run1.csv rl_scope COM5 16 65536 192.168.1.178 5555 32 512 1.0 0.001 0.0\n"
         "  rl_host.exe --dump-waveform wavedump rl_scope COM5 16 65536 192.168.1.178 5555 200 50000 0.15\n"
         "  rl_host.exe rl_scope COM5 16 65536 192.168.1.178 5555 2000 500000 0.15 0.0 0.0 3000000\n"
+        "  rl_host.exe --results diag.csv rl_diag COM5 16 65536\n"
+        "  rl_host.exe --adaptive-diag --load-threads 3 --results run1.csv --checkpoint run1.ckpt "
+        "rl_scope COM5 16 65536 192.168.1.178 5555\n"
     );
 }
 
@@ -105,6 +150,9 @@ int main(int argc, char **argv) {
     rl_run_options_t options;
     memset(&options, 0, sizeof(options));
     options.skip_board = -1;
+
+    rl_diag_options_t diag_options;
+    memset(&diag_options, 0, sizeof(diag_options));
 
     while (argi < argc) {
         if (strcmp(argv[argi], "--debug") == 0) {
@@ -184,7 +232,39 @@ int main(int argc, char **argv) {
             argi += 2;
             continue;
         }
+        if (strcmp(argv[argi], "--diag-flags") == 0) {
+            if (argi + 1 >= argc) {
+                print_usage_and_exit();
+            }
+            options.diag_flags = parse_int_decimal(argv[argi + 1], "DIAG_FLAGS");
+            if (options.diag_flags < 0 || (options.diag_flags & ~DIAG_ALL_BITS) != 0) {
+                die("--diag-flags must be 0 or a bitwise-OR of the DIAG_FLAGS table (see usage)");
+            }
+            argi += 2;
+            continue;
+        }
+        if (strcmp(argv[argi], "--load-threads") == 0) {
+            if (argi + 1 >= argc) {
+                print_usage_and_exit();
+            }
+            options.load_threads = parse_int_decimal(argv[argi + 1], "LOAD_THREADS");
+            if (options.load_threads < 0 || options.load_threads > RL_MAX_LOAD_THREADS) {
+                die("--load-threads must be between 0 and 15 (see usage)");
+            }
+            argi += 2;
+            continue;
+        }
+        if (strcmp(argv[argi], "--adaptive-diag") == 0) {
+            options.adaptive_diag = true;
+            ++argi;
+            continue;
+        }
         break;
+    }
+
+    if (options.adaptive_diag && options.diag_flags != 0) {
+        die("--adaptive-diag and --diag-flags are mutually exclusive - adaptive mode selects "
+            "diag_flags per iteration via its own bandit");
     }
 
     if (argc - argi < 1) {
@@ -199,15 +279,23 @@ int main(int argc, char **argv) {
         }
         rc = rl_mode_ping(argv[argi + 1], parse_board_index(argv[argi + 2]));
     } else if (strcmp(argv[argi], "run1") == 0) {
-        if (argc - argi != 5 && argc - argi != 6) {
+        if (argc - argi != 5 && argc - argi != 6 && argc - argi != 7) {
             print_usage_and_exit();
         }
-        int diag_mode = (argc - argi == 6) ? parse_int_decimal(argv[argi + 5], "DIAG_MODE") : 0;
+        int diag_flags = (argc - argi >= 6) ? parse_int_decimal(argv[argi + 5], "DIAG_FLAGS") : 0;
+        if (diag_flags < 0 || (diag_flags & ~DIAG_ALL_BITS) != 0) {
+            die("DIAG_FLAGS must be 0 or a bitwise-OR of the DIAG_FLAGS table (see usage)");
+        }
+        int load_threads = (argc - argi == 7) ? parse_int_decimal(argv[argi + 6], "LOAD_THREADS") : 0;
+        if (load_threads < 0 || load_threads > RL_MAX_LOAD_THREADS) {
+            die("LOAD_THREADS must be between 0 and 15 (see usage)");
+        }
         rc = rl_mode_run1(argv[argi + 1],
                           parse_board_index(argv[argi + 2]),
                           parse_u32_decimal(argv[argi + 3], "SEED"),
                           parse_int_decimal(argv[argi + 4], "STEPS"),
-                          diag_mode);
+                          diag_flags,
+                          load_threads);
     } else if (strcmp(argv[argi], "rl") == 0) {
         if (argc - argi != 4) {
             print_usage_and_exit();
@@ -259,6 +347,16 @@ int main(int argc, char **argv) {
                           &rigol,
                           &options);
         rigol_net_cleanup();
+    } else if (strcmp(argv[argi], "rl_diag") == 0) {
+        if (argc - argi != 4) {
+            print_usage_and_exit();
+        }
+        diag_options.rng_seed = options.rng_seed;
+        diag_options.results_path = options.results_path;
+        rc = rl_mode_diag(argv[argi + 1],
+                          parse_u32_decimal(argv[argi + 2], "SEED_START"),
+                          parse_u32_decimal(argv[argi + 3], "SEED_END"),
+                          &diag_options);
     } else {
         print_usage_and_exit();
     }

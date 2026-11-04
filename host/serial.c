@@ -131,9 +131,15 @@ void serial_send_run(serial_t *serial, int board_index, uint32_t seed, int steps
     serial_write_frame(serial, board_index, payload);
 }
 
-void serial_send_run_diag(serial_t *serial, int board_index, uint32_t seed, int steps, int diag_mode) {
+void serial_send_run_diag(serial_t *serial, int board_index, uint32_t seed, int steps, int diag_flags) {
     char payload[128];
-    snprintf(payload, sizeof(payload), "RUN %u %d %d\n", seed, steps, diag_mode);
+    snprintf(payload, sizeof(payload), "RUN %u %d %d\n", seed, steps, diag_flags);
+    serial_write_frame(serial, board_index, payload);
+}
+
+void serial_send_run_power(serial_t *serial, int board_index, uint32_t seed, int steps, int diag_flags, int load_threads) {
+    char payload[128];
+    snprintf(payload, sizeof(payload), "RUN %u %d %d %d\n", seed, steps, diag_flags, load_threads);
     serial_write_frame(serial, board_index, payload);
 }
 
