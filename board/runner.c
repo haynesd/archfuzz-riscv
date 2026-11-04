@@ -63,6 +63,10 @@ subset without the board ever needing new code for a new combination:
   DIAG_FP_SINGLE  0x1000  single-precision denormal/NaN/rounding-tie
   DIAG_BITMANIP   0x2000  Zbb clz/ctz/cpop/ror (real opcode iff __riscv_zbb)
   DIAG_FRM        0x4000  non-default FP rounding mode probe (self-restoring)
+  DIAG_VECTOR     0x8000  plain RVV vle32.v/vadd.vv/vse32.v (real opcode iff
+                          __riscv_vector; safe no-op otherwise - NOT a
+                          GhostWrite-class test, see diag_step_vector's doc
+                          comment)
 
 Example: diag_flags=0x011 runs ALU+FP only; 0x1C0 runs all three CSR reads
 together. Only rl_host.exe's run1 and rl_diag modes ever send diag_flags
@@ -886,13 +890,14 @@ static inline uint64_t read_csr_instret(void) {
 #define DIAG_FP_SINGLE   (1u << 12) /* single-precision denormal/NaN/rounding-tie */
 #define DIAG_BITMANIP    (1u << 13) /* Zbb clz/ctz/cpop/ror */
 #define DIAG_FRM         (1u << 14) /* non-default FP rounding mode probe */
+#define DIAG_VECTOR      (1u << 15) /* plain RVV vle32.v/vadd.vv/vse32.v - real opcode iff __riscv_vector */
 
 #define DIAG_DEFAULT  (DIAG_ALU | DIAG_MEMORY | DIAG_AMO | DIAG_BRANCH)
 #define DIAG_ALL_BITS (DIAG_ALU | DIAG_MEMORY | DIAG_AMO | DIAG_BRANCH | \
                        DIAG_FP | DIAG_MISALIGN | DIAG_CSR_CYCLE | \
                        DIAG_CSR_TIME | DIAG_CSR_INSTRET | DIAG_AMO_D | \
                        DIAG_LRSC | DIAG_DIV | DIAG_FP_SINGLE | \
-                       DIAG_BITMANIP | DIAG_FRM)
+                       DIAG_BITMANIP | DIAG_FRM | DIAG_VECTOR)
 
 //============================================================================
 //   Opcode-Level Attribution IDs (OP_*)
@@ -909,9 +914,9 @@ static inline uint64_t read_csr_instret(void) {
 //       construct (ALU/MEMORY/BRANCH/FP/MISALIGN/CSR_*/FP_SINGLE) exact
 //       attribution for free, and identifies which of DEFAULT's four
 //       sub-calls was in flight.
-//     - Sub-op ids inside the six compound constructs that issue several
+//     - Sub-op ids inside the seven compound constructs that issue several
 //       distinct instructions per call (AMO, AMO_D, LRSC, DIV, BITMANIP,
-//       FRM) - one id per distinct instruction, in program order,
+//       FRM, VECTOR) - one id per distinct instruction, in program order,
 //       overwriting the dispatch-level id the moment execution actually
 //       enters that specific sub-instruction.
 //
@@ -941,6 +946,7 @@ enum {
     OP_FP_SINGLE,
     OP_BITMANIP,
     OP_FRM,
+    OP_VECTOR,
 
     /* diag_step_amo sub-ops, program order (runner.c diag_step_amo) */
     OP_AMO_ADD_W,
@@ -993,7 +999,12 @@ enum {
        corrupted for every subsequent RUN */
     OP_FRM_SET,
     OP_FRM_COMPUTE,
-    OP_FRM_RESTORE
+    OP_FRM_RESTORE,
+
+    /* diag_step_vector sub-ops, program order */
+    OP_VECTOR_LOAD,
+    OP_VECTOR_ADD,
+    OP_VECTOR_STORE
 };
 
 //============================================================================
@@ -1423,6 +1434,62 @@ static inline void diag_step_frm(uint32_t *acc, uint32_t r) {
     *acc += mode;
 }
 
+/* Plain, architecturally-valid RVV (vector) exercise: vsetvli, two
+   vle32.v loads, one vadd.vv, one vse32.v store, all on ordinary local
+   arrays via ordinary virtual addresses - no raw opcode encoding, no
+   physical addresses, no /proc/self/pagemap, no root. This is NOT a
+   GhostWrite-class (CVE-2024-44067) test: that bug lives specifically on
+   a malformed/non-standard vector-store encoding that bypasses normal
+   address translation, and a well-formed vse32.v never touches that
+   path. This construct exists only to give the vector unit *any* cross-
+   board coverage at all (previously zero - every other construct in
+   this file is scalar) through the existing checksum/power/bisection
+   pipeline, same as every other DIAG_* here.
+
+   Real opcode only when the board's own build already targets the V
+   extension (__riscv_vector, set by -march, never forced here) - exactly
+   the __riscv_zbb precedent above. Unlike Zbb there is no meaningful
+   portable software equivalent for "exercise the real vector unit", so
+   the fallback is a safe no-op, not an emulation: a board without V
+   support simply contributes nothing from this construct, the same
+   honest "unsupported" behavior discussed for anything that can't run
+   safely on a given board. */
+static inline void diag_step_vector(uint32_t *acc, uint32_t r, uint32_t idx) {
+#if defined(__riscv_vector)
+    uint32_t a[4], b[4], out[4];
+    for (int i = 0; i < 4; i++) {
+        a[i] = r ^ (uint32_t)(idx + (uint32_t)i);
+        b[i] = *acc + (uint32_t)i;
+    }
+
+    g_last_op_id = OP_VECTOR_LOAD;
+    asm volatile (
+        "vsetvli zero, %0, e32, m1\n\t"
+        "vle32.v v0, (%1)\n\t"
+        "vle32.v v1, (%2)"
+        :
+        : "r"(4), "r"(a), "r"(b)
+        : "memory"
+    );
+    g_last_op_id = OP_VECTOR_ADD;
+    asm volatile ("vadd.vv v2, v0, v1" ::: "memory");
+    g_last_op_id = OP_VECTOR_STORE;
+    asm volatile (
+        "vse32.v v2, (%0)"
+        :
+        : "r"(out)
+        : "memory"
+    );
+
+    *acc ^= out[0];
+    *acc += out[1] ^ out[2] ^ out[3];
+#else
+    (void)acc;
+    (void)r;
+    (void)idx;
+#endif
+}
+
 typedef struct {
     uint32_t checksum;
     uint32_t flags;
@@ -1604,6 +1671,10 @@ static run_result_t workload_windowed(uint32_t seed, int steps, int diag_flags) 
             if (diag_flags & DIAG_FRM) {
                 g_last_op_id = OP_FRM;
                 diag_step_frm(&acc, r);
+            }
+            if (diag_flags & DIAG_VECTOR) {
+                g_last_op_id = OP_VECTOR;
+                diag_step_vector(&acc, r, idx);
             }
         }
 

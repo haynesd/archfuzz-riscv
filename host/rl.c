@@ -185,6 +185,7 @@ const char *rl_op_id_name(uint32_t op_id) {
         case OP_FP_SINGLE: return "FP_SINGLE";
         case OP_BITMANIP: return "BITMANIP";
         case OP_FRM: return "FRM";
+        case OP_VECTOR: return "VECTOR";
         case OP_AMO_ADD_W: return "AMO_ADD_W";
         case OP_AMO_XOR_W: return "AMO_XOR_W";
         case OP_AMO_AND_W: return "AMO_AND_W";
@@ -224,6 +225,9 @@ const char *rl_op_id_name(uint32_t op_id) {
         case OP_FRM_SET: return "FRM_SET";
         case OP_FRM_COMPUTE: return "FRM_COMPUTE";
         case OP_FRM_RESTORE: return "FRM_RESTORE";
+        case OP_VECTOR_LOAD: return "VECTOR_LOAD";
+        case OP_VECTOR_ADD: return "VECTOR_ADD";
+        case OP_VECTOR_STORE: return "VECTOR_STORE";
         default: return "UNKNOWN";
     }
 }
@@ -1562,6 +1566,7 @@ int rl_mode_loop(const char *com_port,
         { DIAG_FP_SINGLE,   "FP_SINGLE",   0, 0.0 },
         { DIAG_BITMANIP,    "BITMANIP",    0, 0.0 },
         { DIAG_FRM,         "FRM",         0, 0.0 },
+        { DIAG_VECTOR,      "VECTOR",      0, 0.0 },
     };
     int construct_arm_count = (int)(sizeof(construct_arms) / sizeof(construct_arms[0]));
 
@@ -2192,6 +2197,7 @@ int rl_mode_diag(const char *com_port,
         { DIAG_FP_SINGLE,   "FP_SINGLE",   0, 0.0 },
         { DIAG_BITMANIP,    "BITMANIP",    0, 0.0 },
         { DIAG_FRM,         "FRM",         0, 0.0 },
+        { DIAG_VECTOR,      "VECTOR",      0, 0.0 },
     };
     int arm_count = (int)(sizeof(arms) / sizeof(arms[0]));
 

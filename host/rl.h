@@ -54,12 +54,13 @@ of board/runner.c for full semantics of both fields.
 #define DIAG_FP_SINGLE   (1 << 12) /* single-precision denormal/NaN/rounding-tie */
 #define DIAG_BITMANIP    (1 << 13) /* Zbb clz/ctz/cpop/ror */
 #define DIAG_FRM         (1 << 14) /* non-default FP rounding mode probe */
+#define DIAG_VECTOR      (1 << 15) /* plain RVV vle32.v/vadd.vv/vse32.v - real opcode iff __riscv_vector */
 
 #define DIAG_ALL_BITS (DIAG_ALU | DIAG_MEMORY | DIAG_AMO | DIAG_BRANCH | \
                        DIAG_FP | DIAG_MISALIGN | DIAG_CSR_CYCLE | \
                        DIAG_CSR_TIME | DIAG_CSR_INSTRET | DIAG_AMO_D | \
                        DIAG_LRSC | DIAG_DIV | DIAG_FP_SINGLE | \
-                       DIAG_BITMANIP | DIAG_FRM)
+                       DIAG_BITMANIP | DIAG_FRM | DIAG_VECTOR)
 
 /*
 -------------------------------------------------------------------------------
@@ -77,7 +78,7 @@ enum {
 
     OP_ALU, OP_MEMORY, OP_AMO, OP_BRANCH, OP_FP, OP_MISALIGN,
     OP_CSR_CYCLE, OP_CSR_TIME, OP_CSR_INSTRET, OP_AMO_D, OP_LRSC, OP_DIV,
-    OP_FP_SINGLE, OP_BITMANIP, OP_FRM,
+    OP_FP_SINGLE, OP_BITMANIP, OP_FRM, OP_VECTOR,
 
     OP_AMO_ADD_W, OP_AMO_XOR_W, OP_AMO_AND_W, OP_AMO_OR_W, OP_AMO_SWAP_W,
     OP_AMO_MIN_W, OP_AMO_MAX_W, OP_AMO_MINU_W, OP_AMO_MAXU_W,
@@ -93,7 +94,9 @@ enum {
 
     OP_CLZ, OP_CTZ, OP_CPOP, OP_ROR,
 
-    OP_FRM_SET, OP_FRM_COMPUTE, OP_FRM_RESTORE
+    OP_FRM_SET, OP_FRM_COMPUTE, OP_FRM_RESTORE,
+
+    OP_VECTOR_LOAD, OP_VECTOR_ADD, OP_VECTOR_STORE
 };
 
 const char *rl_op_id_name(uint32_t op_id);
