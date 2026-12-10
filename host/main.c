@@ -85,6 +85,15 @@ static void print_usage_and_exit(void) {
         "                              (no timing/power), so cross-board clock skew can't starve\n"
         "                              a rare construct the way it dominates step-count\n"
         "                              selection. Mutually exclusive with --diag-flags\n"
+        "  --random-diag               rl/rl_scope: ablation baseline - like --adaptive-diag,\n"
+        "                              diag_flags and step count are chosen fresh every\n"
+        "                              iteration, but uniformly at random instead of via UCB1,\n"
+        "                              with no retirement and no epsilon slice (every arm stays\n"
+        "                              equally likely for the whole campaign). Same reward,\n"
+        "                              incident, and bisection pipeline as --adaptive-diag - only\n"
+        "                              the selection policy differs - for a direct, same-rig\n"
+        "                              comparison against the adaptive bandit. Mutually exclusive\n"
+        "                              with --adaptive-diag and --diag-flags\n"
         "  --load-threads <N>          rl/rl_scope: run N extra CPU-bound threads on each\n"
         "                              board alongside every measured workload (0-15, default\n"
         "                              0). A single measured core's current draw is too small\n"
@@ -262,12 +271,25 @@ int main(int argc, char **argv) {
             ++argi;
             continue;
         }
+        if (strcmp(argv[argi], "--random-diag") == 0) {
+            options.random_diag = true;
+            ++argi;
+            continue;
+        }
         break;
     }
 
     if (options.adaptive_diag && options.diag_flags != 0) {
         die("--adaptive-diag and --diag-flags are mutually exclusive - adaptive mode selects "
             "diag_flags per iteration via its own bandit");
+    }
+    if (options.random_diag && options.diag_flags != 0) {
+        die("--random-diag and --diag-flags are mutually exclusive - random-diag mode selects "
+            "diag_flags per iteration uniformly at random");
+    }
+    if (options.random_diag && options.adaptive_diag) {
+        die("--random-diag and --adaptive-diag are mutually exclusive - pick one construct-"
+            "selection policy");
     }
 
     if (argc - argi < 1) {

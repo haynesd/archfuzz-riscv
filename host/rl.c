@@ -100,6 +100,28 @@ distribution once baseline-subtracted wave data is available.
 #define RL_POWER_ZSCORE_THRESHOLD 3.0 /* z above which excess starts counting */
 
 /*
+ * Found 2026-11-25: RL_ZETA*excess (above) was being folded into
+ * construct_reward on the raw single-sample z-score, before any
+ * replication check at all - the exact same "one lucky/unlucky reading
+ * permanently biases mean_reward" failure mode RL_DIAG_EXPLORE_EPSILON
+ * was added to contain for d_fault. The investigation gate below
+ * (RL_POWER_BISECT_TRIGGER_ZSCORE/RL_POWER_REPLICATE_TRIALS) only
+ * guards whether a full bisection launches; it did nothing to stop a
+ * transient spike that never clears that higher bar - like the
+ * documented z=8.98 case that didn't reproduce on replay - from still
+ * landing in the bandit's reward history every time the lower bar (3.0)
+ * is crossed. RL_POWER_REWARD_CONFIRM_TRIALS gates the reward itself:
+ * a few cheap replication probes, scored against the same frozen
+ * baseline_snapshot, must show a strict majority still elevated before
+ * excess is allowed to touch construct_reward. Deliberately smaller
+ * than RL_POWER_REPLICATE_TRIALS - this guards one reward credit, not a
+ * multi-minute incident investigation - and, like every other
+ * replication probe in this file, never folds into the live
+ * power_baseline[].
+ */
+#define RL_POWER_REWARD_CONFIRM_TRIALS 3
+
+/*
  * A power anomaly big enough to trigger a full replication+bisection
  * investigation needs a much stricter bar than the reward-bonus
  * threshold above: each probe in that investigation costs a full Rigol
@@ -113,6 +135,55 @@ distribution once baseline-subtracted wave data is available.
  */
 #define RL_POWER_BISECT_TRIGGER_ZSCORE 6.0
 #define RL_POWER_REPLICATE_TRIALS 5 /* matches RL_BISECT_REPRO_TRIALS for consistency */
+
+/*
+ * v3.0 (2026-11-29): RL_ZETA*excess (used unshaped below in earlier
+ * versions) pays the same reward per unit of z-score regardless of how
+ * close that z-score is to RL_POWER_BISECT_TRIGGER_ZSCORE. Observed in
+ * adaptive_run2_2026-11-28: MISALIGN's z plateaued around 4-5 - confirmed,
+ * real, but never close to the 6.0 investigation trigger - and absorbed
+ * ~75% of all construct-bandit pulls for the rest of the run, starving
+ * everything else. rl_power_reward_shape() keeps reward small while a
+ * construct sits in that "confirmed but plateaued" zone and ramps it up
+ * steeply only as z approaches the trigger, so UCB1 is pulled toward
+ * constructs actually closing in on a real investigation rather than ones
+ * that found a comfortable, uninformative mid-range z. Above the trigger
+ * itself the shaping is linear, same as the old unshaped behavior - this
+ * only changes the climb toward RL_POWER_BISECT_TRIGGER_ZSCORE, not
+ * anything past it.
+ */
+static double rl_power_reward_shape(double excess) {
+    double span = RL_POWER_BISECT_TRIGGER_ZSCORE - RL_POWER_ZSCORE_THRESHOLD;
+    if (excess <= 0.0 || span <= 0.0) {
+        return 0.0;
+    }
+    if (excess >= span) {
+        return span + (excess - span);
+    }
+    double t = excess / span;
+    return span * t * t * t;
+}
+
+/*
+ * v3.0 (2026-11-29): paid once per genuinely-confirmed incident - either a
+ * digital bisection that actually ran (not a cheap skipped(confirmed) re-
+ * hit) or a power-triggered investigation that passed both replication and
+ * bisection - on top of whatever per-sample reward already applies. Before
+ * this, confirming a real incident earned a construct no more reward than
+ * one large sample already had, so nothing pushed UCB1 to keep favoring a
+ * construct that's actively producing confirmable incidents over one
+ * that's merely noisy. Scaled well above RL_ZETA times
+ * rl_power_reward_shape's ceiling (RL_ZETA * the threshold-to-trigger span)
+ * so a real confirmation clearly outweighs accumulated plateau noise, but
+ * far below a fault's ~1e6/board scale so it never reads as equivalent to
+ * an architectural fault. Applied via an extra rl_diag_update_arm() call
+ * (not folded into construct_reward) since confirmation happens in code
+ * that runs after this iteration's one regular update - this means the
+ * bonus counts as one extra pull on construct_pulls, a known, deliberately
+ * accepted side effect of keeping this change small rather than
+ * restructuring the main loop's update ordering.
+ */
+#define RL_FINDING_BONUS 200000.0
 
 /*
  * Fraction of adaptive_diag iterations forced to a uniformly random
@@ -857,6 +928,28 @@ here already came from the scored iteration's own capture).
 #define RL_INCIDENT_CONFIRM_THRESHOLD 3
 
 /*
+ * How many total bisection attempts a construct gets before it's retired
+ * as "characterized probabilistic" even without ever reaching
+ * RL_INCIDENT_CONFIRM_THRESHOLD's deterministic streak. Added 2026-11-16
+ * after the --adaptive-diag vs --random-diag ablation comparison
+ * (ablation_random_diag_2026-11-14 vs adaptive_diag_2026-11-15, 6000
+ * iterations each): LRSC's checksum-mismatch reward is real but its repro
+ * rate never stabilizes, so confirmed_stable can never fire "by
+ * construction" (see rl_incident_memo_update's doc comment below) and
+ * UCB1 kept re-selecting it forever - 4928/6000 pulls (82%) in the
+ * adaptive run, versus ~350 (uniform) for every other arm in the random
+ * baseline run over the same budget. Unlike RL_INCIDENT_CONFIRM_THRESHOLD,
+ * this doesn't require identical results - just enough independent
+ * samples that the repro-rate statistic itself is now the answer, and
+ * continuing to spend the construct bandit's budget re-deriving it adds
+ * no new information. Kept well above RL_INCIDENT_CONFIRM_THRESHOLD so a
+ * genuinely deterministic construct is never caught by this path instead
+ * of the real one - it should only ever fire for something that keeps
+ * showing variability.
+ */
+#define RL_PROBABILISTIC_CHARACTERIZE_THRESHOLD 10
+
+/*
 -------------------------------------------------------------------------------
 rl_incident_memo_t
 -------------------------------------------------------------------------------
@@ -864,21 +957,151 @@ One per construct arm, indexed the same way as construct_arms[]/
 power_baseline[]. Tracks whether this construct's disagreement has already
 been bisected to a stable, deterministic minimal reproducer, so repeated
 incidents from the same construct stop re-running the full descent once
-that's established. Not checkpointed, same reasoning as rl_power_baseline_t -
-cheap to re-earn in the first few incidents of a fresh process.
+that's established. Checkpointed (see rl_incident_memo_checkpoint_save/load
+below) - originally left out on the assumption retirement state was "cheap
+to re-earn" after a restart, but a 2026-11-26/27 campaign with two
+hardware-triggered restarts showed otherwise: LRSC and the CSR constructs
+lost their retirement every time and had to re-accumulate bisect_attempts/
+consecutive_identical from zero, burning real bisection and scope time
+re-deriving conclusions that were already settled. Unlike
+rl_power_baseline_t (still intentionally not checkpointed - a running
+mean/variance is genuinely cheap to rebuild and isn't tied to a
+pass/fail verdict), losing this state has a real, measured cost.
 -------------------------------------------------------------------------------
 */
 typedef struct {
     bool confirmed_stable;
+    bool characterized_probabilistic;  /* retired via RL_PROBABILISTIC_CHARACTERIZE_THRESHOLD instead of a deterministic streak - see its doc comment */
     bool has_last;
     int last_minimal_steps;
     bool last_monotonic;
     double last_repro_rate_pct;
-    uint32_t last_attributed_op_id;   /* remembered for the skipped(confirmed) CSV row once this construct retires */
+    uint32_t last_attributed_op_id;   /* remembered for the skipped(confirmed)/skipped(probabilistic) CSV row once this construct retires */
     double last_op_attribution_pct;
     int consecutive_identical;
+    int bisect_attempts;    /* total rl_incident_memo_update() calls ever, never reset by variability (unlike consecutive_identical) */
+    double repro_rate_sum;  /* sum of repro_rate_pct across bisect_attempts, for reporting the mean once characterized_probabilistic fires */
     uint64_t skip_count;
 } rl_incident_memo_t;
+
+/*
+-------------------------------------------------------------------------------
+rl_incident_memo_is_retired
+-------------------------------------------------------------------------------
+True once a construct should stop being offered to the construct bandit -
+either because it's a confirmed deterministic fault (confirmed_stable) or
+because it's been sampled enough times that its non-deterministic repro
+rate is itself the stable answer (characterized_probabilistic). Centralizes
+the OR so a future third retirement reason doesn't need to be duplicated
+at every call site.
+-------------------------------------------------------------------------------
+*/
+static inline bool rl_incident_memo_is_retired(const rl_incident_memo_t *memo) {
+    return memo->confirmed_stable || memo->characterized_probabilistic;
+}
+
+/*
+-------------------------------------------------------------------------------
+Incident-memo checkpointing (adaptive_diag/random_diag retirement state)
+-------------------------------------------------------------------------------
+Kept in its own "<checkpoint_path>.memo" file, parallel to
+rl_construct_checkpoint_save/load's "<checkpoint_path>.diag" - same reasoning
+for a separate file (this is opt-in-feature state, never touches the
+long-validated step-arm checkpoint format). Each line also carries that
+arm's diag_flags so a mismatched or reordered construct_arms[] is detected
+and the whole file is discarded rather than silently assigning one
+construct's retirement history to a different construct.
+-------------------------------------------------------------------------------
+*/
+static void rl_incident_memo_checkpoint_save(const char *base_path, const rl_incident_memo_t *memo,
+                                             const rl_diag_arm_t *arms, int arm_count) {
+    if (!base_path || !*base_path) {
+        return;
+    }
+
+    char path[600];
+    snprintf(path, sizeof(path), "%s.memo", base_path);
+
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        rl_log_message(RL_LOG_WARN, "Failed to write incident-memo checkpoint: %s", path);
+        return;
+    }
+
+    for (int i = 0; i < arm_count; ++i) {
+        const rl_incident_memo_t *m = &memo[i];
+        fprintf(f, "%d %d %d %d %d %d %.17g %u %.17g %d %d %.17g %" PRIu64 "\n",
+               arms[i].diag_flags,
+               m->confirmed_stable ? 1 : 0,
+               m->characterized_probabilistic ? 1 : 0,
+               m->has_last ? 1 : 0,
+               m->last_minimal_steps,
+               m->last_monotonic ? 1 : 0,
+               m->last_repro_rate_pct,
+               m->last_attributed_op_id,
+               m->last_op_attribution_pct,
+               m->consecutive_identical,
+               m->bisect_attempts,
+               m->repro_rate_sum,
+               m->skip_count);
+    }
+    fclose(f);
+}
+
+static void rl_incident_memo_checkpoint_load(const char *base_path, rl_incident_memo_t *memo,
+                                             const rl_diag_arm_t *arms, int arm_count) {
+    if (!base_path || !*base_path) {
+        return;
+    }
+
+    char path[600];
+    snprintf(path, sizeof(path), "%s.memo", base_path);
+
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return;
+    }
+
+    for (int i = 0; i < arm_count; ++i) {
+        int diag_flags = 0;
+        int confirmed_stable = 0, characterized_probabilistic = 0, has_last = 0, last_monotonic = 0;
+        int last_minimal_steps = 0, consecutive_identical = 0, bisect_attempts = 0;
+        double last_repro_rate_pct = 0.0, last_op_attribution_pct = 0.0, repro_rate_sum = 0.0;
+        unsigned last_attributed_op_id = 0;
+        uint64_t skip_count = 0;
+
+        if (fscanf(f, "%d %d %d %d %d %d %lf %u %lf %d %d %lf %" SCNu64,
+                   &diag_flags, &confirmed_stable, &characterized_probabilistic, &has_last,
+                   &last_minimal_steps, &last_monotonic, &last_repro_rate_pct,
+                   &last_attributed_op_id, &last_op_attribution_pct, &consecutive_identical,
+                   &bisect_attempts, &repro_rate_sum, &skip_count) != 13) {
+            rl_log_message(RL_LOG_WARN, "Incident-memo checkpoint %s is truncated; stopping at arm %d", path, i);
+            break;
+        }
+        if (diag_flags != arms[i].diag_flags) {
+            rl_log_message(RL_LOG_WARN,
+                           "Incident-memo checkpoint arm %d flags mismatch (file=0x%x expected=0x%x); leaving fresh",
+                           i, (unsigned)diag_flags, (unsigned)arms[i].diag_flags);
+            continue;
+        }
+
+        memo[i].confirmed_stable = confirmed_stable != 0;
+        memo[i].characterized_probabilistic = characterized_probabilistic != 0;
+        memo[i].has_last = has_last != 0;
+        memo[i].last_minimal_steps = last_minimal_steps;
+        memo[i].last_monotonic = last_monotonic != 0;
+        memo[i].last_repro_rate_pct = last_repro_rate_pct;
+        memo[i].last_attributed_op_id = last_attributed_op_id;
+        memo[i].last_op_attribution_pct = last_op_attribution_pct;
+        memo[i].consecutive_identical = consecutive_identical;
+        memo[i].bisect_attempts = bisect_attempts;
+        memo[i].repro_rate_sum = repro_rate_sum;
+        memo[i].skip_count = skip_count;
+    }
+
+    fclose(f);
+    rl_log_message(RL_LOG_INFO, "Resumed incident-memo checkpoint %s", path);
+}
 
 /*
 -------------------------------------------------------------------------------
@@ -1250,11 +1473,21 @@ static void rl_incident_memo_update(rl_incident_memo_t *memo, rl_bisect_result_t
     memo->last_repro_rate_pct = result.repro_rate_pct;
     memo->last_attributed_op_id = result.attributed_op_id;
     memo->last_op_attribution_pct = result.op_attribution_pct;
+    memo->bisect_attempts++;
+    memo->repro_rate_sum += result.repro_rate_pct;
 
     if (!memo->confirmed_stable &&
         result.monotonic && result.repro_rate_pct >= 100.0 &&
         memo->consecutive_identical >= RL_INCIDENT_CONFIRM_THRESHOLD) {
         memo->confirmed_stable = true;
+    }
+
+    /* Only reachable while still !confirmed_stable (checked above may have
+       just flipped it true this call, which short-circuits this one) - a
+       construct can retire via exactly one of the two paths, never both. */
+    if (!memo->confirmed_stable && !memo->characterized_probabilistic &&
+        memo->bisect_attempts >= RL_PROBABILISTIC_CHARACTERIZE_THRESHOLD) {
+        memo->characterized_probabilistic = true;
     }
 }
 
@@ -1467,6 +1700,52 @@ static rl_bisect_result_t rl_replicate_power_incident(serial_t *serial,
                                     line_buf, line_buf_size);
 }
 
+/*
+-------------------------------------------------------------------------------
+rl_power_reward_confirmed
+-------------------------------------------------------------------------------
+Guards construct_reward's power-anomaly bonus (RL_ZETA * excess, added in
+rl_mode_loop below) against being credited from a single noisy reading -
+see RL_POWER_REWARD_CONFIRM_TRIALS's doc comment for why this exists.
+Runs a few extra digital+scope probes at the exact triggering (seed,
+steps, diag_flags), each scored with rl_power_zscore_against() against
+the frozen pre-anomaly baseline_snapshot (never the live, still-mutating
+power_baseline[]), and requires a strict majority to still clear
+RL_POWER_ZSCORE_THRESHOLD - same majority rule as
+rl_replicate_power_incident, just a cheaper trial count since this gates
+one reward credit, not a full incident investigation. These probes are
+diagnostic only and are never folded into power_baseline[].
+-------------------------------------------------------------------------------
+*/
+static bool rl_power_reward_confirmed(serial_t *serial,
+                               const rigol_config_t *rigol,
+                               const rl_run_options_t *options,
+                               uint32_t seed,
+                               int diag_flags,
+                               int full_steps,
+                               int pair_idx,
+                               const rl_power_baseline_t *baseline_snapshot,
+                               char *line_buf,
+                               int line_buf_size) {
+    int elevated_count = 0;
+    for (int t = 0; t < RL_POWER_REWARD_CONFIRM_TRIALS; ++t) {
+        triple_result_t probe_result;
+        wave_diff_summary_t probe_wave;
+        bool ok = rl_execute_triple_with_power(serial, rigol, options->skip_board, options->board_delay_ms,
+                                               seed, full_steps, diag_flags, options->load_threads,
+                                               line_buf, line_buf_size, &probe_result, &probe_wave);
+        if (ok && probe_wave.valid) {
+            double z = rl_power_zscore_against(baseline_snapshot, pair_idx, rl_wave_pair_total(&probe_wave, pair_idx));
+            rl_log_message(RL_LOG_INFO, "[POWER] reward-confirm probe %d/%d: z=%.2f",
+                           t + 1, RL_POWER_REWARD_CONFIRM_TRIALS, z);
+            if (z >= RL_POWER_ZSCORE_THRESHOLD) {
+                elevated_count++;
+            }
+        }
+    }
+    return elevated_count * 2 > RL_POWER_REWARD_CONFIRM_TRIALS; /* strict majority, mirrors rl_replicate_power_incident */
+}
+
 int rl_mode_loop(const char *com_port,
                  uint32_t seed_lo,
                  uint32_t seed_hi,
@@ -1487,6 +1766,7 @@ int rl_mode_loop(const char *com_port,
         .dump_waveform_count = 0,
         .diag_flags = 0,
         .adaptive_diag = false,
+        .random_diag = false,
     };
     if (!options) {
         options = &default_options;
@@ -1495,6 +1775,20 @@ int rl_mode_loop(const char *com_port,
         die("adaptive_diag and a nonzero diag_flags are mutually exclusive - adaptive mode "
             "selects diag_flags per iteration via its own bandit");
     }
+    if (options->random_diag && options->diag_flags != 0) {
+        die("random_diag and a nonzero diag_flags are mutually exclusive - random_diag mode "
+            "selects diag_flags per iteration uniformly at random");
+    }
+    if (options->random_diag && options->adaptive_diag) {
+        die("random_diag and adaptive_diag are mutually exclusive - pick one construct-selection "
+            "policy");
+    }
+    /* True for either construct-selection mode (UCB1 or uniform-random) -
+       everything downstream of arm selection itself (checkpointing, incident
+       memo/retirement, bisection, logging) is shared between the two so the
+       ablation comparison holds every variable fixed except the selection
+       rule. */
+    bool diag_arm_active = options->adaptive_diag || options->random_diag;
     int checkpoint_interval = options->checkpoint_interval > 0 ? options->checkpoint_interval : 20;
 
     if (options->skip_board >= 0 && options->skip_board < RL_BOARD_COUNT) {
@@ -1516,6 +1810,16 @@ int rl_mode_loop(const char *com_port,
                        "100%% repro) it is retired from both UCB1 and this random slice for the rest of "
                        "the run",
                        RL_DIAG_EXPLORE_EPSILON * 100.0);
+    } else if (options->random_diag) {
+        rl_log_message(RL_LOG_INFO,
+                       "random_diag ENABLED (ablation baseline) - diag_flags and step count drawn "
+                       "uniformly at random every iteration instead of via UCB1/epsilon-slice; a "
+                       "confirmed-stable construct is still skipped for re-bisection (same memo as "
+                       "--adaptive-diag, to avoid burning bisection cost on a fully characterized "
+                       "fault), but selection itself never excludes it - every arm stays equally "
+                       "likely to be picked for the whole campaign. Everything else (reward "
+                       "computation, incident detection, bisection, checkpointing) is identical to "
+                       "--adaptive-diag so the two are directly comparable on this rig");
     } else if (options->diag_flags != 0) {
         rl_log_message(RL_LOG_WARN,
                        "diag_flags=0x%x forced for every RUN command - this is a reward/bandit pipeline "
@@ -1582,8 +1886,9 @@ int rl_mode_loop(const char *com_port,
     memset(incident_memo, 0, sizeof(incident_memo));
 
     uint64_t iteration = rl_checkpoint_load(options->checkpoint_path, arms, RL_ARM_COUNT);
-    if (options->adaptive_diag) {
+    if (diag_arm_active) {
         rl_construct_checkpoint_load(options->checkpoint_path, construct_arms, construct_arm_count);
+        rl_incident_memo_checkpoint_load(options->checkpoint_path, incident_memo, construct_arms, construct_arm_count);
     }
 
     uint32_t rng_state = options->rng_seed ? options->rng_seed : (uint32_t)time(NULL);
@@ -1632,20 +1937,30 @@ int rl_mode_loop(const char *com_port,
     uint64_t consecutive_wave_failures = 0;
 
     while (true) {
-        int arm_index = rl_choose_ucb_arm(arms, RL_ARM_COUNT);
+        int arm_index = options->random_diag
+            ? (int)(rl_rng_next(&rng_state) % (uint32_t)RL_ARM_COUNT)
+            : rl_choose_ucb_arm(arms, RL_ARM_COUNT);
         int steps = arms[arm_index].steps;
 
         int construct_arm_index = -1;
         int effective_diag_flags = options->diag_flags;
-        if (options->adaptive_diag) {
+        if (options->random_diag) {
+            /* Ablation baseline for --adaptive-diag: uniform over every
+               construct arm, no retirement check, no epsilon split - the
+               point is a selection policy with no adaptation at all, not a
+               cheaper version of the bandit. */
+            construct_arm_index = (int)(rl_rng_next(&rng_state) % (uint32_t)construct_arm_count);
+            effective_diag_flags = construct_arms[construct_arm_index].diag_flags;
+        } else if (options->adaptive_diag) {
             /* Recomputed every iteration (cheap, O(16)) rather than
-               maintained incrementally - confirmed_stable only ever flips
-               false->true, never back, so this is always consistent with
+               maintained incrementally - both confirmed_stable and
+               characterized_probabilistic only ever flip false->true,
+               never back, so this is always consistent with
                incident_memo's current state. */
             bool construct_retired[sizeof(construct_arms) / sizeof(construct_arms[0])];
             int live_arm_count = 0;
             for (int i = 0; i < construct_arm_count; ++i) {
-                construct_retired[i] = incident_memo[i].confirmed_stable;
+                construct_retired[i] = rl_incident_memo_is_retired(&incident_memo[i]);
                 if (!construct_retired[i]) {
                     live_arm_count++;
                 }
@@ -1839,15 +2154,16 @@ int rl_mode_loop(const char *com_port,
          * DEFAULT-only iterations restores the step bandit's original,
          * validated meaning (how long should the normal workload run)
          * instead of letting it be contaminated by whatever the construct
-         * bandit happens to be doing. No effect when adaptive_diag is off
-         * (effective_diag_flags is always options->diag_flags, unchanged).
+         * bandit happens to be doing. Applies under random_diag too, for the
+         * same reason. No effect when neither is on (effective_diag_flags is
+         * always options->diag_flags, unchanged).
          */
-        bool step_arm_informative = !options->adaptive_diag || (effective_diag_flags == 0);
+        bool step_arm_informative = !diag_arm_active || (effective_diag_flags == 0);
         if (step_arm_informative) {
             rl_update_arm(&arms[arm_index], reward);
         }
 
-        if (options->adaptive_diag) {
+        if (diag_arm_active) {
             double construct_reward = rl_compute_construct_divergence(&result, options->skip_board);
 
             /* Snapshot before this iteration's rl_power_zscore_and_update()
@@ -1875,13 +2191,27 @@ int rl_mode_loop(const char *com_port,
                 }
                 double excess = worst_z - RL_POWER_ZSCORE_THRESHOLD;
                 if (excess > 0.0) {
-                    construct_reward += RL_ZETA * excess;
-                    rl_log_message(RL_LOG_WARN,
-                                   "[POWER] construct=%s pair%s z=%.2f (threshold=%.1f) - elevated power "
-                                   "divergence relative to this construct's own history, reward+=%.1f",
-                                   construct_arms[construct_arm_index].name,
-                                   pair_names[worst_pair], worst_z, RL_POWER_ZSCORE_THRESHOLD,
-                                   RL_ZETA * excess);
+                    bool reward_confirmed = rl_power_reward_confirmed(
+                        &serial, rigol, options, seed, effective_diag_flags, steps,
+                        worst_pair, &baseline_snapshot, line, (int)sizeof(line));
+                    if (reward_confirmed) {
+                        double shaped_excess = rl_power_reward_shape(excess);
+                        construct_reward += RL_ZETA * shaped_excess;
+                        rl_log_message(RL_LOG_WARN,
+                                       "[POWER] construct=%s pair%s z=%.2f (threshold=%.1f) - elevated power "
+                                       "divergence relative to this construct's own history, confirmed by a "
+                                       "majority of %d replication probes, reward+=%.1f",
+                                       construct_arms[construct_arm_index].name,
+                                       pair_names[worst_pair], worst_z, RL_POWER_ZSCORE_THRESHOLD,
+                                       RL_POWER_REWARD_CONFIRM_TRIALS, RL_ZETA * shaped_excess);
+                    } else {
+                        rl_log_message(RL_LOG_INFO,
+                                       "[POWER] construct=%s pair%s z=%.2f (threshold=%.1f) - did not replicate "
+                                       "across %d confirmation probe(s), not crediting reward (likely transient noise)",
+                                       construct_arms[construct_arm_index].name,
+                                       pair_names[worst_pair], worst_z, RL_POWER_ZSCORE_THRESHOLD,
+                                       RL_POWER_REWARD_CONFIRM_TRIALS);
+                    }
                 }
             }
 
@@ -1892,18 +2222,23 @@ int rl_mode_loop(const char *com_port,
              * reward-bonus threshold is worth a full replication+bisection
              * pass - see RL_POWER_BISECT_TRIGGER_ZSCORE's doc comment for
              * why the bar is much higher here than the one just above.
-             * Skipped once this construct is already confirmed_stable
-             * (retired) - matches the digital path's treatment and avoids
-             * re-investigating an already-characterized construct.
+             * Skipped once this construct is already retired (either
+             * confirmed_stable or characterized_probabilistic) - matches
+             * the digital path's treatment and avoids re-investigating an
+             * already-characterized construct.
              */
             if (worst_pair >= 0 && worst_z >= RL_POWER_BISECT_TRIGGER_ZSCORE &&
-                !incident_memo[construct_arm_index].confirmed_stable) {
+                !rl_incident_memo_is_retired(&incident_memo[construct_arm_index])) {
                 bool power_confirmed = false;
                 rl_bisect_result_t power_result = rl_replicate_power_incident(
                     &serial, rigol, options, seed, effective_diag_flags,
                     construct_arms[construct_arm_index].name, steps, worst_pair, worst_z,
                     &baseline_snapshot, incidents_file, line, (int)sizeof(line), &power_confirmed);
                 if (power_confirmed) {
+                    /* v3.0: reward the bandit for this construct actually
+                       producing a confirmable incident, not just an
+                       elevated sample - see RL_FINDING_BONUS's doc comment. */
+                    rl_diag_update_arm(&construct_arms[construct_arm_index], RL_FINDING_BONUS);
                     rl_incident_memo_t *power_memo = &incident_memo[construct_arm_index];
                     rl_incident_memo_update(power_memo, power_result);
                     if (power_memo->confirmed_stable && power_memo->skip_count == 0) {
@@ -1914,6 +2249,16 @@ int rl_mode_loop(const char *com_port,
                                        "throughput goes to other constructs instead",
                                        construct_arms[construct_arm_index].name,
                                        RL_INCIDENT_CONFIRM_THRESHOLD, power_result.minimal_steps);
+                    } else if (power_memo->characterized_probabilistic && power_memo->skip_count == 0) {
+                        rl_log_message(RL_LOG_INFO,
+                                       "[INCIDENT] construct=%s characterized as probabilistic after %d "
+                                       "power-triggered bisection attempts (never reached a stable "
+                                       "monotonic repro streak; mean repro_rate=%.1f%%, last=%.1f%%) - "
+                                       "retired from the construct bandit for the rest of this run; "
+                                       "campaign throughput goes to other constructs instead",
+                                       construct_arms[construct_arm_index].name, power_memo->bisect_attempts,
+                                       power_memo->repro_rate_sum / power_memo->bisect_attempts,
+                                       power_result.repro_rate_pct);
                     }
                 }
             }
@@ -1932,31 +2277,34 @@ int rl_mode_loop(const char *com_port,
             bool has_mismatch = rl_result_has_mismatch(&result, options->skip_board);
             if (has_fault || has_mismatch) {
                 const char *reason = has_fault ? "fault" : "checksum_mismatch";
-                const char *construct_name = options->adaptive_diag
+                const char *construct_name = diag_arm_active
                                                   ? construct_arms[construct_arm_index].name
                                                   : "FIXED";
-                /* The memo only applies in adaptive_diag mode, where
-                   construct_arm_index identifies which construct to key it
-                   by - a fixed-diag_flags session (construct_arm_index==-1)
-                   always bisects, matching its existing, less-visited,
-                   already-cautious validation-mode behavior. */
-                rl_incident_memo_t *memo = options->adaptive_diag ? &incident_memo[construct_arm_index] : NULL;
+                /* The memo only applies when a construct bandit (adaptive or
+                   random) is active, where construct_arm_index identifies
+                   which construct to key it by - a fixed-diag_flags session
+                   (construct_arm_index==-1) always bisects, matching its
+                   existing, less-visited, already-cautious validation-mode
+                   behavior. */
+                rl_incident_memo_t *memo = diag_arm_active ? &incident_memo[construct_arm_index] : NULL;
 
-                if (memo && memo->confirmed_stable) {
+                if (memo && rl_incident_memo_is_retired(memo)) {
                     memo->skip_count++;
+                    const char *descent_kind = memo->confirmed_stable ? "skipped(confirmed)" : "skipped(probabilistic)";
                     if (memo->skip_count == 1 || memo->skip_count == 50 ||
                         (memo->skip_count >= 200 && memo->skip_count % 500 == 0)) {
                         rl_log_message(RL_LOG_INFO,
                                        "[INCIDENT] construct=%s already characterized (minimal_steps=%d, "
-                                       "repro_rate=100%%) - skipping re-bisection (%" PRIu64 " skipped so far)",
-                                       construct_name, memo->last_minimal_steps, memo->skip_count);
+                                       "repro_rate=%.1f%%) - skipping re-bisection (%" PRIu64 " skipped so far)",
+                                       construct_name, memo->last_minimal_steps, memo->last_repro_rate_pct,
+                                       memo->skip_count);
                     }
                     if (incidents_file) {
                         fprintf(incidents_file,
-                               "%u,0x%x,%s,%d,%s,%d,%.1f,%d,%d,skipped(confirmed),%u,%s\n",
+                               "%u,0x%x,%s,%d,%s,%d,%.1f,%d,%d,%s,%u,%s\n",
                                seed, (unsigned)effective_diag_flags, construct_name, steps, reason,
                                memo->last_minimal_steps, memo->last_repro_rate_pct,
-                               RL_BISECT_REPRO_TRIALS, RL_BISECT_REPRO_TRIALS,
+                               RL_BISECT_REPRO_TRIALS, RL_BISECT_REPRO_TRIALS, descent_kind,
                                memo->last_attributed_op_id, rl_op_id_name(memo->last_attributed_op_id));
                         fflush(incidents_file);
                     }
@@ -1965,6 +2313,11 @@ int rl_mode_loop(const char *com_port,
                         &serial, options, seed, effective_diag_flags, construct_name,
                         steps, reason, incidents_file, line, (int)sizeof(line));
                     if (memo) {
+                        /* v3.0: see RL_FINDING_BONUS's doc comment - this
+                           branch only runs when bisection actually fired
+                           (not a skipped(confirmed) re-hit), so every call
+                           here is a genuinely new confirmed incident. */
+                        rl_diag_update_arm(&construct_arms[construct_arm_index], RL_FINDING_BONUS);
                         rl_incident_memo_update(memo, bisect_result);
                         if (memo->confirmed_stable && memo->skip_count == 0) {
                             rl_log_message(RL_LOG_INFO,
@@ -1973,6 +2326,15 @@ int rl_mode_loop(const char *com_port,
                                            "from the construct bandit for the rest of this run; campaign "
                                            "throughput goes to other constructs instead",
                                            construct_name, RL_INCIDENT_CONFIRM_THRESHOLD, bisect_result.minimal_steps);
+                        } else if (memo->characterized_probabilistic && memo->skip_count == 0) {
+                            rl_log_message(RL_LOG_INFO,
+                                           "[INCIDENT] construct=%s characterized as probabilistic after %d "
+                                           "bisection attempts (never reached a stable monotonic repro streak; "
+                                           "mean repro_rate=%.1f%%, last=%.1f%%) - retired from the construct "
+                                           "bandit for the rest of this run; campaign throughput goes to other "
+                                           "constructs instead",
+                                           construct_name, memo->bisect_attempts,
+                                           memo->repro_rate_sum / memo->bisect_attempts, bisect_result.repro_rate_pct);
                         }
                     }
                 }
@@ -1989,7 +2351,7 @@ int rl_mode_loop(const char *com_port,
                        arms[arm_index].steps,
                        arms[arm_index].pulls,
                        arms[arm_index].mean_reward);
-        if (options->adaptive_diag) {
+        if (diag_arm_active) {
             rl_log_message(RL_LOG_INFO,
                            "  construct=%s diag_flags=0x%x pulls=%" PRIu64 " mean=%.2f",
                            construct_arms[construct_arm_index].name,
@@ -2001,16 +2363,17 @@ int rl_mode_loop(const char *com_port,
         rl_results_write_row(iteration, &result, arms[arm_index].steps, arms[arm_index].pulls,
                              arms[arm_index].mean_reward, digital, reward, wave_summary_ptr,
                              effective_diag_flags,
-                             options->adaptive_diag ? construct_arms[construct_arm_index].name : "FIXED",
-                             options->adaptive_diag ? construct_arms[construct_arm_index].pulls : 0,
-                             options->adaptive_diag ? construct_arms[construct_arm_index].mean_reward : 0.0);
+                             diag_arm_active ? construct_arms[construct_arm_index].name : "FIXED",
+                             diag_arm_active ? construct_arms[construct_arm_index].pulls : 0,
+                             diag_arm_active ? construct_arms[construct_arm_index].mean_reward : 0.0);
 
         iteration++;
 
         if (options->checkpoint_path && (iteration % (uint64_t)checkpoint_interval) == 0) {
             rl_checkpoint_save(options->checkpoint_path, arms, RL_ARM_COUNT, iteration);
-            if (options->adaptive_diag) {
+            if (diag_arm_active) {
                 rl_construct_checkpoint_save(options->checkpoint_path, construct_arms, construct_arm_count);
+                rl_incident_memo_checkpoint_save(options->checkpoint_path, incident_memo, construct_arms, construct_arm_count);
             }
         }
     }
@@ -2040,13 +2403,18 @@ code paths for the sake of this one.
 /*
  * `retired` (nullable, parallel-indexed to arms) excludes an arm from
  * selection entirely - used by rl_mode_loop to stop UCB1 from re-pulling a
- * construct whose incident_memo has confirmed_stable=true. A confirmed
- * fault is fully characterized (deterministic, 100% repro, minimal_steps
- * known) - pulling it again adds no information but its enormous D_fault
- * reward (~1e6/faulting board) keeps winning the UCB argmax forever, which
- * is exactly the "99.8% of iterations re-confirm the same CSR fault"
- * throughput problem the incident memo was built to fix but didn't, since
- * the memo only skipped the bisection follow-up, not the arm pull itself.
+ * construct whose incident_memo is rl_incident_memo_is_retired(). A
+ * confirmed fault is fully characterized (deterministic, 100% repro,
+ * minimal_steps known) - pulling it again adds no information but its
+ * enormous D_fault reward (~1e6/faulting board) keeps winning the UCB
+ * argmax forever, which is exactly the "99.8% of iterations re-confirm the
+ * same CSR fault" throughput problem the incident memo was built to fix
+ * but didn't, since the memo only skipped the bisection follow-up, not the
+ * arm pull itself. The same capture happens to a non-deterministic
+ * construct (LRSC) whose repro rate never settles enough to confirm
+ * deterministic - RL_PROBABILISTIC_CHARACTERIZE_THRESHOLD retires it too,
+ * on sample count instead of a streak, once it's clear repeated pulls are
+ * just re-measuring the same already-known repro-rate statistic.
  * rl_mode_diag's own loop has no memo concept and always passes NULL here,
  * so its behavior is unchanged.
  */

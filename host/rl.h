@@ -456,6 +456,21 @@ Fields:
                          (e.g. a reproducible SIGILL fault) can't fully
                          starve exploration of the remaining constructs for
                          the rest of a long campaign.
+  random_diag          - false (default). true: like adaptive_diag, a second
+                         bandit's worth of construct selection happens every
+                         iteration (diag_flags must be 0), but both the
+                         construct arm and the step-count arm are drawn
+                         uniformly at random instead of via UCB1, and
+                         retirement/the 15% epsilon slice are bypassed
+                         entirely (every arm, including an already-confirmed
+                         one, stays equally likely forever). Exists purely as
+                         an ablation baseline - same reward computation, same
+                         incident/bisection/attribution pipeline, same wire
+                         protocol, only the selection POLICY differs - so a
+                         campaign run with this flag is directly comparable
+                         to one run with --adaptive-diag on the same rig.
+                         Mutually exclusive with --adaptive-diag and
+                         --diag-flags.
 -------------------------------------------------------------------------------
 */
 typedef struct {
@@ -470,6 +485,7 @@ typedef struct {
     int diag_flags;
     int load_threads;
     bool adaptive_diag;
+    bool random_diag;
 } rl_run_options_t;
 
 /*
